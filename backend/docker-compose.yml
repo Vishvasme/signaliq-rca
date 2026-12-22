@@ -1,0 +1,16 @@
+# Optional: Run real Prometheus alongside your FastAPI backend.
+# Start FastAPI first (start-backend.bat), then run:
+#   docker compose up -d
+# Prometheus UI will be at http://localhost:9090
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: signaliq-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

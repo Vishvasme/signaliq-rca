@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://signaliq.local/schemas/diagnosis.schema.json",
+  "title": "SignalIQ Diagnosis",
+  "description": "Structured Level 1 read-only root cause diagnosis output with confidence breakdown, evidence, causal chain, and tool call audit trail.",
+  "type": "object",
+  "required": [
+    "incident_id",
+    "what",
+    "where",
+    "why",
+    "confidence",
+    "confidence_breakdown",
+    "evidence",
+    "causal_chain",
+    "read_only",
+    "tool_calls"
+  ],
+  "properties": {
+    "incident_id": {
+      "type": "string",
+      "description": "Unique incident identifier (e.g., INC-L101)."
+    },
+    "what": {
+      "type": "string",
+      "description": "Short root cause classification."
+    },
+    "where": {
+      "type": "string",
+      "description": "Affected service, node, or subsystem (e.g., orders-db / prod)."
+    },
+    "why": {
+      "type": "string",
+      "description": "Causal explanation chain describing why the anomaly occurred."
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "description": "Weighted confidence score in [0.0, 1.0]."
+    },
+    "confidence_breakdown": {
+      "type": "object",
+      "required": [
+        "anomaly_strength",
+        "evidence_coverage",
+        "causal_consistency",
+        "agent_certainty",
+        "weights"
+      ],
+      "properties": {
+        "anomaly_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "evidence_coverage": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "causal_consistency": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "agent_certainty": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "weights": {
+          "type": "object",
+          "required": [
+            "anomaly_strength",
+            "evidence_coverage",
+            "causal_consistency",
+            "agent_certainty"
+          ],
+          "properties": {
+            "anomaly_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "evidence_coverage": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "causal_consistency": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "agent_certainty": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "type", "source", "query", "timestamp", "summary"],
+        "properties": {
+          "id": { "type": "string" },
+          "type": {
+            "type": "string",
+            "enum": ["metric", "log", "trace", "topology", "db_stat", "config"]
+          },
+          "source": { "type": "string" },
+          "query": { "type": "string" },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "summary": { "type": "string" },
+          "raw_ref": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "causal_chain": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["step", "actor", "effect"],
+        "properties": {
+          "step": { "type": "integer", "minimum": 1 },
+          "actor": { "type": "string" },
+          "effect": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "read_only": {
+      "type": "boolean",
+      "const": true
+    },
+    "tool_calls": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["tool", "method", "args", "ts"],
+        "properties": {
+          "tool": { "type": "string" },
+          "method": { "type": "string", "const": "GET" },
+          "args": { "type": "object" },
+          "ts": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

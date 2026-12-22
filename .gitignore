@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+.venv/
+venv/
+backend/venv/
+backend/.venv/
+
+# Build & caches
+dist/
+.vite/
+__pycache__/
+*.pyc
+tsconfig.tsbuildinfo
+
+# Environment & logs
+.env
+*.log
+backend/audit_log.jsonl
+
+# OS
+.DS_Store
