@@ -171,11 +171,6 @@ export function InvestigationPage({
   const stage = frame === 0 ? 1 : frame <= totalSteps ? 2 : frame === totalSteps + 1 ? 3 : 4;
   const visibleSteps = inc.steps.slice(0, Math.max(0, Math.min(frame, totalSteps)));
   const isUncertain = inc.confidence < 60;
-  const confidenceScore = inc.structuredDiagnosis
-    ? inc.structuredDiagnosis.confidence
-    : Number((inc.confidence / 100).toFixed(2));
-  const confBadgeClass = confidenceScore < 0.5 ? 'badge-wn' : confidenceScore < 0.75 ? 'badge-ac' : 'badge-ok';
-  const confBarColor = confidenceScore < 0.5 ? 'var(--wn)' : confidenceScore < 0.75 ? 'var(--ac)' : 'var(--ok)';
   const pinned = pinnedKeys.includes(inc.key);
 
   const evidenceCategories = useMemo(
@@ -456,8 +451,8 @@ export function InvestigationPage({
             <h2>
               Stage 3 · Root cause diagnosis
               <span className="sp" />
-              <span className={`badge ${confBadgeClass}`}>
-                Confidence {confidenceScore.toFixed(2)}
+              <span className={`badge ${isUncertain ? 'badge-wn' : 'badge-ok'}`}>
+                Confidence {inc.confidence}%
               </span>
             </h2>
 
@@ -502,12 +497,12 @@ export function InvestigationPage({
               <span className="k" style={{ fontWeight: 700 }}>
                 Diagnosis confidence
               </span>
-              <b className="mono">{confidenceScore.toFixed(2)} ({inc.confidence}%)</b>
+              <b className="mono">{inc.confidence}%</b>
               <div className="progress-bar">
                 <span
                   style={{
-                    width: `${frame > totalSteps ? Math.round(confidenceScore * 100) : 0}%`,
-                    background: confBarColor
+                    width: `${frame > totalSteps ? inc.confidence : 0}%`,
+                    background: isUncertain ? 'var(--wn)' : inc.confidence >= 85 ? 'var(--ok)' : 'var(--ac)'
                   }}
                 />
               </div>
@@ -585,61 +580,12 @@ export function InvestigationPage({
                   'none auto-matched — inspect Evidence Vault below'}
               </div>
             )}
-            {inc.structuredDiagnosis?.causal_chain && inc.structuredDiagnosis.causal_chain.length > 0 && (
-              <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--bd)' }}>
-                <div className="k" style={{ fontWeight: 700, marginBottom: 8 }}>
-                  Structured causal timeline (cause → effect)
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {inc.structuredDiagnosis.causal_chain.map((c) => (
-                    <div key={c.step} className="row" style={{ fontSize: 12.5 }}>
-                      <span className="badge badge-neu mono">Step {c.step}</span>
-                      <b>{c.actor}</b>
-                      <span className="k">→</span>
-                      <span style={{ color: 'var(--t2)' }}>{c.effect}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
           <div className="grid g2" style={{ marginBottom: 16 }}>
             <div className="card">
               <h2>Confidence score breakdown</h2>
-              {inc.structuredDiagnosis?.confidence_breakdown ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {[
-                    ['Anomaly strength', inc.structuredDiagnosis.confidence_breakdown.anomaly_strength, inc.structuredDiagnosis.confidence_breakdown.weights.anomaly_strength],
-                    ['Evidence coverage', inc.structuredDiagnosis.confidence_breakdown.evidence_coverage, inc.structuredDiagnosis.confidence_breakdown.weights.evidence_coverage],
-                    ['Causal consistency', inc.structuredDiagnosis.confidence_breakdown.causal_consistency, inc.structuredDiagnosis.confidence_breakdown.weights.causal_consistency],
-                    ['Agent certainty', inc.structuredDiagnosis.confidence_breakdown.agent_certainty, inc.structuredDiagnosis.confidence_breakdown.weights.agent_certainty]
-                  ].map(([lbl, val, wt]) => {
-                    const scoreVal = Number(val);
-                    const weightVal = Number(wt);
-                    const barCol = scoreVal < 0.5 ? 'var(--wn)' : scoreVal < 0.75 ? 'var(--ac)' : 'var(--ok)';
-                    return (
-                      <div key={String(lbl)} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <div className="row" style={{ fontSize: 12.5 }}>
-                          <span className="k">{lbl} <span className="mono">(w={weightVal.toFixed(2)})</span></span>
-                          <span className="sp" />
-                          <b className="mono">{scoreVal.toFixed(2)}</b>
-                        </div>
-                        <div className="progress-bar" style={{ height: 6 }}>
-                          <span style={{ width: `${Math.round(scoreVal * 100)}%`, background: barCol }} />
-                        </div>
-                      </div>
-                    );
-                  })}
-                  <div className="row" style={{ paddingTop: 6, borderTop: '1px solid var(--bd)' }}>
-                    <b>Weighted confidence</b>
-                    <span className="sp" />
-                    <b className="mono" style={{ fontSize: 16 }}>
-                      {confidenceScore.toFixed(2)}
-                    </b>
-                  </div>
-                </div>
-              ) : inc.confidenceBreakdown ? (
+              {inc.confidenceBreakdown ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {[
                     ['Supporting evidence weight', `+${inc.confidenceBreakdown.evidenceSupport}`, 'var(--ok-tx)'],
@@ -807,45 +753,6 @@ export function InvestigationPage({
             <div className="k" style={{ marginTop: 10 }}>
               <b>Unavailable telemetry:</b> {inc.unavailableSource}
             </div>
-
-            {inc.structuredDiagnosis?.evidence && inc.structuredDiagnosis.evidence.length > 0 && (
-              <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--bd)' }}>
-                <div className="k" style={{ fontWeight: 700, marginBottom: 8 }}>
-                  Structured diagnosis evidence ({inc.structuredDiagnosis.evidence.length})
-                </div>
-                {inc.structuredDiagnosis.evidence.map((sev) => {
-                  const isOpen = !!openEvidenceIds[`struct-${sev.id}`];
-                  return (
-                    <div className={`accordion ${isOpen ? 'open' : ''}`} key={sev.id}>
-                      <button
-                        className="accordion-head"
-                        onClick={() =>
-                          setOpenEvidenceIds((prev) => ({ ...prev, [`struct-${sev.id}`]: !prev[`struct-${sev.id}`] }))
-                        }
-                      >
-                        {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                        <span className="mono k">{sev.id}</span>
-                        <span className="badge badge-ac">{sev.type}</span>
-                        <b>{sev.source}</b>
-                        <span className="mono k">{sev.timestamp}</span>
-                        <span className="sp" />
-                        <span className="k" style={{ textAlign: 'right', maxWidth: 340, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {sev.summary}
-                        </span>
-                      </button>
-                      {isOpen && (
-                        <div className="accordion-body">
-                          <div className="k" style={{ marginBottom: 6 }}>
-                            <b>Read-only query:</b> <span className="mono">{sev.query}</span>
-                          </div>
-                          {sev.raw_ref && <div className="query-box">{sev.raw_ref}</div>}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
           </div>
 
           {challenge && challenge.incidentKey === inc.key && (

@@ -47,55 +47,6 @@ export interface RootCauseSummary {
   affected: string;
 }
 
-export interface StructuredConfidenceBreakdown {
-  anomaly_strength: number;
-  evidence_coverage: number;
-  causal_consistency: number;
-  agent_certainty: number;
-  weights: {
-    anomaly_strength: number;
-    evidence_coverage: number;
-    causal_consistency: number;
-    agent_certainty: number;
-  };
-}
-
-export interface StructuredEvidence {
-  id: string;
-  type: 'metric' | 'log' | 'trace' | 'topology' | 'db_stat' | 'config';
-  source: string;
-  query: string;
-  timestamp: string;
-  summary: string;
-  raw_ref?: string | null;
-}
-
-export interface StructuredCausalStep {
-  step: number;
-  actor: string;
-  effect: string;
-}
-
-export interface StructuredToolCall {
-  tool: string;
-  method: 'GET';
-  args: Record<string, unknown>;
-  ts: string;
-}
-
-export interface StructuredDiagnosis {
-  incident_id: string;
-  what: string;
-  where: string;
-  why: string;
-  confidence: number;
-  confidence_breakdown: StructuredConfidenceBreakdown;
-  evidence: StructuredEvidence[];
-  causal_chain: StructuredCausalStep[];
-  read_only: true;
-  tool_calls: StructuredToolCall[];
-}
-
 export interface Incident {
   id: string;
   key: string;
@@ -129,7 +80,6 @@ export interface Incident {
     contradictionBonus: number;
     missingSourcePenalty: number;
   };
-  structuredDiagnosis?: StructuredDiagnosis;
 }
 
 export interface ServiceNode {

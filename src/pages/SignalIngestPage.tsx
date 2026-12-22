@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowRight, CheckCircle2, Plug, RefreshCw, Sparkles, UploadCloud, Zap } from 'lucide-react';
-import { Incident, StructuredDiagnosis } from '../types';
+import { Incident } from '../types';
 import { SERVICE_NODES } from '../data/scenarios';
 import { analyzeCustomSignal, CustomSignalResult } from '../utils/engine';
 import { MetricChart } from '../components/MetricChart';
@@ -133,7 +133,6 @@ export function SignalIngestPage({ defaultSigma, nextSeq, onCreateIncident, onOp
         detected: boolean;
         source: string;
         message: string;
-        diagnosis?: StructuredDiagnosis | null;
         incident: Incident | null;
       };
       if (!payload.detected || !payload.incident) {
@@ -142,7 +141,6 @@ export function SignalIngestPage({ defaultSigma, nextSeq, onCreateIncident, onOp
       }
       const uniqueInc: Incident = {
         ...payload.incident,
-        structuredDiagnosis: payload.diagnosis ?? payload.incident.structuredDiagnosis,
         key: `${payload.incident.id}-${Date.now()}`
       };
       onCreateIncident(uniqueInc);
@@ -238,9 +236,6 @@ export function SignalIngestPage({ defaultSigma, nextSeq, onCreateIncident, onOp
         <div className="row" style={{ paddingTop: 10, borderTop: '1px solid var(--bd)' }}>
           <span className="k">
             <Zap size={13} style={{ verticalAlign: 'middle' }} /> Demo target fault injection:
-          </span>
-          <span className="badge badge-neu" title="Local demo harness only — never called by the read-only agent">
-            Demo control plane (not used by agent)
           </span>
           <button style={{ padding: '5px 10px', fontSize: 12 }} onClick={() => triggerBackendFault('db-pool', 'DB Pool Exhaustion')} disabled={backendLoading}>
             DB Pool

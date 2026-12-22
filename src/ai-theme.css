@@ -1,0 +1,91 @@
+/* Visual layer: tinted light/dark palettes, 3D background and motion.
+   Loaded after styles.css. Delete this import to restore the original look. */
+
+/* Light: lavender mist */
+:root {
+  --bg: #eef0fc;
+  --bg2: #e6e9fa;
+  --sf: #fcfcff;
+  --sf2: #f1f2fd;
+  --sf3: #e5e8fa;
+  --bd: #d8dcf3;
+  --bd2: #c1c7ea;
+  --tx: #1b1f4b;
+  --t2: #4d5480;
+  --t3: #6c739c;
+}
+
+/* Dark: midnight indigo */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --bg: #0e1233;
+    --bg2: #12173d;
+    --sf: #171d47;
+    --sf2: #1d2454;
+    --sf3: #262e66;
+    --bd: #2c356d;
+    --bd2: #404b8c;
+    --tx: #eef0ff;
+    --t2: #aeb5e0;
+    --t3: #868ebd;
+  }
+}
+:root[data-theme='dark'] {
+  --bg: #0e1233;
+  --bg2: #12173d;
+  --sf: #171d47;
+  --sf2: #1d2454;
+  --sf3: #262e66;
+  --bd: #2c356d;
+  --bd2: #404b8c;
+  --tx: #eef0ff;
+  --t2: #aeb5e0;
+  --t3: #868ebd;
+}
+
+.ai-bg {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  animation: aiFade 1.4s ease both;
+}
+
+/* Let the scene show through, while text stays on near-solid surfaces */
+.card { background: color-mix(in srgb, var(--sf) 76%, transparent); }
+.app-nav { background: color-mix(in srgb, var(--sf) 76%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+@media (max-width: 860px) {
+  .app-nav { background: color-mix(in srgb, var(--sf) 97%, transparent); }
+}
+
+/* Staggered page entrance */
+.page-enter { animation: none; }
+.page-enter > * { animation: aiRise 0.6s var(--ease) backwards; }
+.page-enter > :nth-child(2) { animation-delay: 0.06s; }
+.page-enter > :nth-child(3) { animation-delay: 0.12s; }
+.page-enter > :nth-child(4) { animation-delay: 0.18s; }
+.page-enter > :nth-child(5) { animation-delay: 0.24s; }
+.page-enter > :nth-child(n + 6) { animation-delay: 0.3s; }
+
+/* Hover depth */
+.card { transition: border-color 0.25s var(--ease), box-shadow 0.25s var(--ease), translate 0.25s var(--ease); }
+.card-hover:hover, .kpi-card:hover {
+  translate: 0 -3px;
+  border-color: color-mix(in srgb, var(--ac) 45%, var(--bd));
+  box-shadow: 0 14px 34px color-mix(in srgb, var(--ac) 18%, transparent);
+}
+
+/* Logo and theme switch */
+.logo-mark { animation: aiGlow 3.6s ease-in-out infinite; }
+button[aria-label='Switch theme'] svg { transition: rotate 0.6s var(--ease); }
+button[aria-label='Switch theme']:hover svg { rotate: 180deg; }
+
+@keyframes aiFade { from { opacity: 0; } }
+@keyframes aiRise { from { opacity: 0; transform: perspective(900px) translateY(18px) rotateX(5deg); } }
+@keyframes aiGlow { 50% { box-shadow: 0 0 22px color-mix(in srgb, var(--ac) 65%, transparent); } }
+
+@media print {
+  .ai-bg { display: none; }
+}
