@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -10,14 +11,18 @@ import {
   Pause,
   Play,
   RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
   SkipBack,
   SkipForward,
   Star,
-  Trash2
+  Trash2,
+  XCircle
 } from 'lucide-react';
-import { ChallengeState, Incident, IncidentStatus, NoteItem, PageId, SourceCategory } from '../types';
+import { ApprovalDecision, ChallengeState, Incident, IncidentStatus, NoteItem, PageId, SourceCategory } from '../types';
 import { SeverityBadge, StatusBadge } from '../components/Badges';
 import { formatEvidenceText } from '../utils/export';
+import { getRemediationPackageForIncident } from '../utils/remediation';
 
 interface InvestigationPageProps {
   incidents: Incident[];
@@ -32,6 +37,8 @@ interface InvestigationPageProps {
   onUpdateStatus: (key: string, status: IncidentStatus) => void;
   onAddNote: (key: string, text: string) => void;
   onDeleteNote: (key: string, noteId: string) => void;
+  approvalDecisions: ApprovalDecision[];
+  onRecordApproval: (incKey: string, decision: ApprovalDecision) => void;
   onNavigate: (page: PageId, incidentKey?: string) => void;
   onNotifyToast: (msg: string, tone?: 'info' | 'ok' | 'wn' | 'cr') => void;
 }
@@ -59,6 +66,8 @@ export function InvestigationPage({
   onUpdateStatus,
   onAddNote,
   onDeleteNote,
+  approvalDecisions,
+  onRecordApproval,
   onNavigate,
   onNotifyToast
 }: InvestigationPageProps) {
@@ -76,6 +85,9 @@ export function InvestigationPage({
   const [openEvidenceIds, setOpenEvidenceIds] = useState<Record<string, boolean>>({});
   const [noteText, setNoteText] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [reviewerName, setReviewerName] = useState('Alex Kumar');
+  const [approvalComment, setApprovalComment] = useState('');
+  const [approvalSubmitting, setApprovalSubmitting] = useState(false);
 
   const timerRef = useRef<number | null>(null);
 
@@ -186,6 +198,40 @@ export function InvestigationPage({
       return `${e.id} ${e.source} ${e.headline} ${e.rationale} ${e.detail}`.toLowerCase().includes(q);
     });
   }, [inc.evidence, evidenceCat, evidenceSearch]);
+
+  const remediation = useMemo(() => getRemediationPackageForIncident(inc), [inc]);
+
+  const submitApprovalDecision = async (decision: 'APPROVE' | 'REJECT') => {
+    setApprovalSubmitting(true);
+    const reviewer = reviewerName.trim() || 'On-Call SRE';
+    const comment = approvalComment.trim();
+    try {
+      const resp = await fetch(`http://127.0.0.1:8000/api/approvals/${encodeURIComponent(inc.id)}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, reviewer, comment: comment || undefined })
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as ApprovalDecision;
+      onRecordApproval(inc.key, { ...data, source: 'backend' });
+      setApprovalComment('');
+    } catch {
+      onRecordApproval(inc.key, {
+        incident_id: inc.id,
+        decision,
+        reviewer,
+        comment,
+        actions_applied: false,
+        execution_blocked: true,
+        message: 'Decision logged locally to audit trail (backend offline). No changes were applied to target systems.',
+        audit_ts: new Date().toISOString(),
+        source: 'local'
+      });
+      setApprovalComment('');
+    } finally {
+      setApprovalSubmitting(false);
+    }
+  };
 
   const copyText = (text: string, label: string, idKey: string) => {
     navigator.clipboard.writeText(text).then(
@@ -823,6 +869,205 @@ export function InvestigationPage({
             </button>
           </div>
         </>
+      )}
+
+      {/* Level 2: Remediation & Human Approval Package (renders whenever a diagnosis is present) */}
+      {stage >= 3 && (
+        <div className="card" style={{ marginTop: 16, borderColor: 'var(--wn)' }}>
+          <div className="row" style={{ marginBottom: 10 }}>
+            <h2 style={{ margin: 0 }}>
+              <ShieldAlert size={17} style={{ color: 'var(--wn)' }} /> Level 2: Remediation &amp; Human Approval Package
+            </h2>
+            <span className="sp" />
+            <span className="badge badge-wn">{remediation.status}</span>
+            <span className="badge badge-ok">
+              actions_applied: {String(remediation.actions_applied)}
+            </span>
+          </div>
+
+          <div className="alert-warn" style={{ marginBottom: 14 }}>
+            <div className="row" style={{ marginBottom: 4 }}>
+              <ShieldCheck size={16} />
+              <b>STOPPED AT HUMAN APPROVAL GATE — No Changes Applied</b>
+            </div>
+            <div>
+              {remediation.approval_gate.reason} {remediation.confidence_note}
+            </div>
+          </div>
+
+          <div style={{ marginBottom: 14 }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>Recommended Actions (Advisory Only)</h3>
+            <ol style={{ margin: 0, paddingLeft: 20, lineHeight: 1.7 }}>
+              {remediation.recommended_actions.map((act, idx) => (
+                <li key={idx} style={{ marginBottom: 4 }}>
+                  {act}
+                </li>
+              ))}
+            </ol>
+          </div>
+
+          <div style={{ marginBottom: 14 }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>Risks &amp; Mitigations</h3>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Severity</th>
+                    <th>Risk</th>
+                    <th>Mitigation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {remediation.risks.map((r, idx) => (
+                    <tr key={idx}>
+                      <td>
+                        <span
+                          className={`badge ${
+                            r.severity === 'high' ? 'badge-cr' : r.severity === 'medium' ? 'badge-wn' : 'badge-ok'
+                          }`}
+                        >
+                          {r.severity.toUpperCase()}
+                        </span>
+                      </td>
+                      <td>{r.description}</td>
+                      <td className="k">{r.mitigation}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="grid g2" style={{ marginBottom: 14 }}>
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>Expected Impact &amp; Affected Services</h3>
+              <div style={{ marginBottom: 6 }}>
+                <span className="k">Expected recovery: </span>
+                <span>{remediation.impact.expected_recovery}</span>
+              </div>
+              <div style={{ marginBottom: 6 }}>
+                <span className="k">Estimated downtime: </span>
+                <b className="mono">{remediation.impact.estimated_downtime}</b>
+              </div>
+              <div style={{ marginBottom: 8 }}>
+                <span className="k">Blast radius: </span>
+                <span>{remediation.impact.blast_radius}</span>
+              </div>
+              <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                {remediation.impact.affected_services.map((svc) => (
+                  <span key={svc} className="badge badge-neu">
+                    {svc}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>Validation Approach (Read-Only Checks)</h3>
+              <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.65 }}>
+                {remediation.validation_steps.map((v, idx) => (
+                  <li key={idx} style={{ marginBottom: 4 }}>
+                    {v}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+
+          <div className="card" style={{ marginBottom: 14 }}>
+            <div className="row" style={{ marginBottom: 8 }}>
+              <h3 style={{ margin: 0, fontSize: 14 }}>Rollback Plan &amp; Trigger Conditions</h3>
+              <span className="sp" />
+              <span className="mono k">Est. rollback: {remediation.rollback_plan.estimated_rollback_time}</span>
+            </div>
+            <div className="grid g2">
+              <div>
+                <div className="k" style={{ fontWeight: 700, marginBottom: 4 }}>
+                  Trigger Conditions
+                </div>
+                <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.6 }}>
+                  {remediation.rollback_plan.trigger_conditions.map((t, idx) => (
+                    <li key={idx}>{t}</li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <div className="k" style={{ fontWeight: 700, marginBottom: 4 }}>
+                  Rollback Steps
+                </div>
+                <ol style={{ margin: 0, paddingLeft: 18, lineHeight: 1.6 }}>
+                  {remediation.rollback_plan.steps.map((s, idx) => (
+                    <li key={idx}>{s}</li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+          </div>
+
+          <div style={{ paddingTop: 12, borderTop: '1px solid var(--bd)' }}>
+            <div className="row" style={{ marginBottom: 8 }}>
+              <b>Human Approval Gate Decision</b>
+              <span className="k">(Logs decision to audit trail only — 0 target changes executed)</span>
+            </div>
+            <div className="row" style={{ marginBottom: 10 }}>
+              <input
+                value={reviewerName}
+                onChange={(e) => setReviewerName(e.target.value)}
+                placeholder="Reviewer name (optional)"
+                aria-label="Reviewer name"
+                style={{ minWidth: 180 }}
+              />
+              <input
+                value={approvalComment}
+                onChange={(e) => setApprovalComment(e.target.value)}
+                placeholder="Optional approval/rejection comment…"
+                aria-label="Approval comment"
+                style={{ flex: 1, minWidth: 220 }}
+              />
+              <button
+                className="btn-primary"
+                disabled={approvalSubmitting}
+                onClick={() => submitApprovalDecision('APPROVE')}
+              >
+                <CheckCircle2 size={14} /> Approve
+              </button>
+              <button
+                className="btn-danger"
+                disabled={approvalSubmitting}
+                onClick={() => submitApprovalDecision('REJECT')}
+              >
+                <XCircle size={14} /> Reject
+              </button>
+            </div>
+
+            {approvalDecisions.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {approvalDecisions.map((d, idx) => (
+                  <div
+                    key={`${d.audit_ts || idx}-${d.decision}`}
+                    className={d.decision === 'APPROVE' ? 'alert-ok' : 'alert-warn'}
+                    style={{ margin: 0 }}
+                  >
+                    <div className="row">
+                      <span className={`badge ${d.decision === 'APPROVE' ? 'badge-ok' : 'badge-cr'}`}>
+                        {d.decision} LOGGED
+                      </span>
+                      <b>{d.reviewer}</b>
+                      {d.comment && <span className="k">— "{d.comment}"</span>}
+                      <span className="sp" />
+                      <span className="badge badge-ok">
+                        actions_applied: {String(d.actions_applied)} · 0 changes executed
+                      </span>
+                    </div>
+                    <div className="k" style={{ marginTop: 4 }}>
+                      {d.message} {d.audit_ts ? `(${d.audit_ts})` : ''}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

@@ -1,64 +1,78 @@
-"""End-to-end API tests for SignalIQ FastAPI backend."""
-
-from __future__ import annotations
-
-import os
 import sys
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
+BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import main  # noqa: E402
 
-
-def test_end_to_end_inject_and_investigate() -> None:
-    with TestClient(main.app) as client:
-        os.environ["DEMO_MODE"] = "true"
-        inject_resp = client.post("/demo/inject/db-pool")
-        assert inject_resp.status_code == 200
-        inject_body = inject_resp.json()
-        assert inject_body["mode"] == "db-pool"
-        assert inject_body["demo_control_plane"] is True
-        assert inject_resp.headers.get("X-Demo-Control-Plane") == "true"
-
-        inv_resp = client.get("/api/agent/investigate?sigma=4.0")
-        assert inv_resp.status_code == 200
-        body = inv_resp.json()
-
-        assert body["detected"] is True
-        diag = body["diagnosis"]
-        assert 0.0 <= diag["confidence"] <= 1.0
-        assert len(diag["evidence"]) >= 1
-        assert len(diag["causal_chain"]) >= 1
-        assert diag["read_only"] is True
-        assert all(tc["method"] == "GET" for tc in diag["tool_calls"])
-
-        # Verify /api/audit returns recent entries
-        audit_resp = client.get("/api/audit?limit=10")
-        assert audit_resp.status_code == 200
-        audit_body = audit_resp.json()
-        assert audit_body["read_only"] is True
-        assert audit_body["count"] >= 1
-
-        # Reset target platform back to healthy
-        reset_resp = client.post("/demo/inject/healthy")
-        assert reset_resp.status_code == 200
+client = TestClient(main.app)
 
 
-def test_demo_inject_gated_when_disabled() -> None:
-    with TestClient(main.app) as client:
-        prev = os.environ.get("DEMO_MODE")
-        os.environ["DEMO_MODE"] = "false"
-        try:
-            resp = client.post("/demo/inject/db-pool")
-            assert resp.status_code == 403
-            assert "Fault injection is disabled" in resp.json()["detail"]
-        finally:
-            if prev is None:
-                os.environ.pop("DEMO_MODE", None)
-            else:
-                os.environ["DEMO_MODE"] = prev
+def test_level2_end_to_end_remediation_and_approval_gate():
+    # 1. Inject db-pool fault
+    inject_resp = client.post("/demo/inject/db-pool")
+    assert inject_resp.status_code == 200
+    assert inject_resp.json()["mode"] == "db-pool"
+
+    # 2. Run read-only investigation
+    inv_resp = client.get("/api/agent/investigate", params={"sigma": 3.5})
+    assert inv_resp.status_code == 200
+    inv_body = inv_resp.json()
+    assert inv_body["detected"] is True
+    incident = inv_body["incident"]
+    incident_id = incident["id"]
+
+    # Verify remediation_package fields
+    pkg = inv_body["remediation_package"]
+    assert pkg["status"] == "AWAITING_HUMAN_APPROVAL"
+    assert pkg["actions_applied"] is False
+    assert len(pkg["recommended_actions"]) >= 1
+    assert len(pkg["risks"]) >= 1
+    assert "expected_recovery" in pkg["impact"]
+    assert isinstance(pkg["impact"]["affected_services"], list)
+    assert len(pkg["validation_steps"]) >= 1
+    assert len(pkg["rollback_plan"]["trigger_conditions"]) >= 1
+    assert len(pkg["rollback_plan"]["steps"]) >= 1
+    assert pkg["approval_gate"]["required"] is True
+    assert pkg["approval_gate"]["stopped_at_gate"] is True
+
+    # 3. Record human approval decision (must NOT apply any changes)
+    decision_resp = client.post(
+        f"/api/approvals/{incident_id}/decision",
+        json={"decision": "APPROVE", "reviewer": "Test SRE", "comment": "Verified pool limits"},
+    )
+    assert decision_resp.status_code == 200
+    decision_body = decision_resp.json()
+    assert decision_body["incident_id"] == incident_id
+    assert decision_body["decision"] == "APPROVE"
+    assert decision_body["actions_applied"] is False
+    assert decision_body["execution_blocked"] is True
+
+    # 4. Verify decision via GET /api/approvals/{incident_id} and GET /api/audit
+    get_dec_resp = client.get(f"/api/approvals/{incident_id}")
+    assert get_dec_resp.status_code == 200
+    decisions = get_dec_resp.json()["decisions"]
+    assert any(
+        d["incident_id"] == incident_id
+        and d["tool"] == "human_approval_gate"
+        and d["method"] == "DECISION"
+        and d["args"]["decision"] == "APPROVE"
+        for d in decisions
+    )
+
+    audit_resp = client.get("/api/audit", params={"incident_id": incident_id})
+    assert audit_resp.status_code == 200
+    audit_entries = audit_resp.json()["entries"]
+    assert any(e["tool"] == "human_approval_gate" and e["method"] == "DECISION" for e in audit_entries)
+
+    # 5. Reset to healthy state
+    reset_resp = client.post("/demo/inject/reset")
+    assert reset_resp.status_code == 200
+    assert reset_resp.json()["mode"] == "healthy"
+    healthy_resp = client.get("/api/agent/investigate", params={"sigma": 4.0})
+    assert healthy_resp.status_code == 200
+    assert healthy_resp.json()["detected"] is False

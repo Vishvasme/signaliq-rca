@@ -64,7 +64,71 @@ class AuditLogEntry(BaseModel):
     ts: str
     incident_id: str
     tool: str
-    method: Literal["GET"] = "GET"
+    method: Literal["GET", "DECISION"] = "GET"
     args: Dict[str, Any] = Field(default_factory=dict)
     result_hash_sha256: str
     ok: bool
+
+
+# ---------------------------------------------------------------------------
+# Level 2: Remediation Recommendation & Human Approval Gate (No Execution)
+# ---------------------------------------------------------------------------
+
+class ApprovalGate(BaseModel):
+    required: Literal[True] = True
+    stopped_at_gate: Literal[True] = True
+    reason: str = "No changes may be applied automatically; human approval required."
+
+
+class RecommendedAction(BaseModel):
+    step: int = Field(..., ge=1)
+    action: str
+    target: str
+    command_preview: Optional[str] = None
+
+
+class RiskItem(BaseModel):
+    severity: Literal["low", "medium", "high"]
+    description: str
+    mitigation: str
+
+
+class ImpactAssessment(BaseModel):
+    expected_recovery: str
+    affected_services: List[str]
+    estimated_downtime: str
+    blast_radius: str
+
+
+class RollbackPlan(BaseModel):
+    trigger_conditions: List[str]
+    steps: List[str]
+    estimated_rollback_time: str
+
+
+class RemediationPackage(BaseModel):
+    status: Literal["AWAITING_HUMAN_APPROVAL"] = "AWAITING_HUMAN_APPROVAL"
+    actions_applied: Literal[False] = False
+    approval_gate: ApprovalGate = Field(default_factory=ApprovalGate)
+    recommended_actions: List[RecommendedAction]
+    risks: List[RiskItem]
+    impact: ImpactAssessment
+    validation_steps: List[str]
+    rollback_plan: RollbackPlan
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: Literal["APPROVE", "REJECT"]
+    reviewer: str = Field(..., min_length=1)
+    comment: Optional[str] = None
+
+
+class ApprovalDecisionResponse(BaseModel):
+    incident_id: str
+    decision: Literal["APPROVE", "REJECT"]
+    reviewer: str
+    comment: Optional[str] = None
+    ts: str
+    actions_applied: Literal[False] = False
+    execution_blocked: Literal[True] = True
+    message: str = "Decision logged to audit trail. No changes were applied to target systems."

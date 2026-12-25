@@ -1,22 +1,47 @@
-import { useMemo, useState } from 'react';
-import { Download, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { BlockedAttempt, Incident } from '../types';
+import { useEffect, useMemo, useState } from 'react';
+import { Download, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { ApprovalDecision, BackendAuditEntry, BlockedAttempt, Incident } from '../types';
 import { PERMISSION_MATRIX } from '../data/scenarios';
 import { exportAuditCSV } from '../utils/export';
 
 interface AuditPageProps {
   incidents: Incident[];
   blockedAttempts: BlockedAttempt[];
+  approvalDecisions: Record<string, ApprovalDecision[]>;
   onSimulateBlockedWrite: (action: string, target: string) => void;
   onNotifyToast: (msg: string, tone?: 'info' | 'ok' | 'wn' | 'cr') => void;
 }
 
-export function AuditPage({ incidents, blockedAttempts, onSimulateBlockedWrite, onNotifyToast }: AuditPageProps) {
+export function AuditPage({
+  incidents,
+  blockedAttempts,
+  approvalDecisions,
+  onSimulateBlockedWrite,
+  onNotifyToast
+}: AuditPageProps) {
   const [search, setSearch] = useState('');
   const [incFilter, setIncFilter] = useState('');
+  const [backendEntries, setBackendEntries] = useState<BackendAuditEntry[]>([]);
+
+  const loadBackendAudit = async () => {
+    try {
+      const resp = await fetch('http://127.0.0.1:8000/api/audit');
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { entries?: BackendAuditEntry[] };
+      if (Array.isArray(data.entries)) {
+        setBackendEntries(data.entries);
+      }
+    } catch {
+      // Backend optional in standalone mode
+    }
+  };
+
+  useEffect(() => {
+    void loadBackendAudit();
+  }, []);
 
   const auditRows = useMemo(() => {
-    const rows = incidents.flatMap((inc) =>
+    const readRows = incidents.flatMap((inc) =>
       inc.steps.map((s, idx) => ({
         id: `AUD-${inc.id.slice(4)}-${idx + 1}`,
         incidentId: inc.id,
@@ -29,16 +54,48 @@ export function AuditPage({ incidents, blockedAttempts, onSimulateBlockedWrite, 
           ? 'Source unavailable'
           : s.outcome === 'Evidence'
             ? 'Read OK · evidence found'
-            : 'Read OK · checked'
+            : 'Read OK · checked',
+        kind: 'read' as const
       }))
     );
+
+    const backendApprovalRows = backendEntries
+      .filter((e) => e.tool === 'human_approval_gate')
+      .map((e, idx) => ({
+        id: `GATE-BE-${idx + 1}`,
+        incidentId: e.incident_id,
+        timestamp: e.ts,
+        operation: `DECISION · ${String(e.args?.decision || 'LOGGED')} (${String(e.args?.reviewer || 'Reviewer')})`,
+        source: 'human_approval_gate',
+        query: `POST /api/approvals/${e.incident_id}/decision`,
+        latencyMs: 0,
+        result: 'Logged · 0 changes applied',
+        kind: 'decision' as const
+      }));
+
+    const localApprovalRows = Object.values(approvalDecisions)
+      .flat()
+      .filter((d) => d.source !== 'backend')
+      .map((d, idx) => ({
+        id: `GATE-LOC-${idx + 1}`,
+        incidentId: d.incident_id,
+        timestamp: d.audit_ts || 'local',
+        operation: `DECISION · ${d.decision} (${d.reviewer})`,
+        source: 'human_approval_gate',
+        query: `DECISION ${d.decision} (no execution)`,
+        latencyMs: 0,
+        result: 'Logged · 0 changes applied',
+        kind: 'decision' as const
+      }));
+
+    const rows = [...backendApprovalRows, ...localApprovalRows, ...readRows];
     const q = search.trim().toLowerCase();
     return rows.filter((r) => {
       if (incFilter && r.incidentId !== incFilter) return false;
       if (!q) return true;
       return `${r.id} ${r.incidentId} ${r.operation} ${r.source} ${r.query}`.toLowerCase().includes(q);
     });
-  }, [incidents, search, incFilter]);
+  }, [incidents, backendEntries, approvalDecisions, search, incFilter]);
 
   return (
     <div className="page-enter">
@@ -127,6 +184,9 @@ export function AuditPage({ incidents, blockedAttempts, onSimulateBlockedWrite, 
               </option>
             ))}
           </select>
+          <button onClick={() => void loadBackendAudit()} title="Refresh backend audit_log.jsonl">
+            <RefreshCw size={14} /> Refresh
+          </button>
           <button
             onClick={() => {
               exportAuditCSV(incidents);
@@ -152,8 +212,8 @@ export function AuditPage({ incidents, blockedAttempts, onSimulateBlockedWrite, 
               </tr>
             </thead>
             <tbody>
-              {auditRows.map((row) => (
-                <tr key={row.id}>
+              {auditRows.map((row, idx) => (
+                <tr key={`${row.id}-${idx}`}>
                   <td className="mono">{row.id}</td>
                   <td className="mono">{row.incidentId}</td>
                   <td className="mono">{row.timestamp}</td>
@@ -162,7 +222,9 @@ export function AuditPage({ incidents, blockedAttempts, onSimulateBlockedWrite, 
                   <td className="mono k">{row.latencyMs}ms</td>
                   <td className="k">{row.result}</td>
                   <td>
-                    <span className="badge badge-ok">Allowed · read-only</span>
+                    <span className={`badge ${row.kind === 'decision' ? 'badge-ac' : 'badge-ok'}`}>
+                      {row.kind === 'decision' ? 'Human gate · 0 writes' : 'Allowed · read-only'}
+                    </span>
                   </td>
                 </tr>
               ))}

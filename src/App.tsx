@@ -21,6 +21,7 @@ import {
 import {
   AccentPreset,
   AnomalyScenarioType,
+  ApprovalDecision,
   BlockedAttempt,
   ChallengeState,
   DensityMode,
@@ -58,6 +59,7 @@ interface PersistedState {
   notes: Record<string, NoteItem[]>;
   pinnedKeys: string[];
   blockedAttempts: BlockedAttempt[];
+  approvalDecisions: Record<string, ApprovalDecision[]>;
   challengeHistory: ChallengeState[];
   seq: number;
   range: RangeKey;
@@ -126,6 +128,9 @@ export function App() {
   const [notes, setNotes] = useState<Record<string, NoteItem[]>>(initialSaved.notes || {});
   const [pinnedKeys, setPinnedKeys] = useState<string[]>(initialSaved.pinnedKeys || []);
   const [blockedAttempts, setBlockedAttempts] = useState<BlockedAttempt[]>(initialSaved.blockedAttempts || []);
+  const [approvalDecisions, setApprovalDecisions] = useState<Record<string, ApprovalDecision[]>>(
+    initialSaved.approvalDecisions || {}
+  );
   const [challengeHistory, setChallengeHistory] = useState<ChallengeState[]>(initialSaved.challengeHistory || []);
   const [activeChallenge, setActiveChallenge] = useState<ChallengeState | undefined>(undefined);
 
@@ -188,6 +193,7 @@ export function App() {
         notes,
         pinnedKeys,
         blockedAttempts: blockedAttempts.slice(0, 25),
+        approvalDecisions,
         challengeHistory: challengeHistory.slice(0, 20),
         seq,
         range,
@@ -210,6 +216,7 @@ export function App() {
     notes,
     pinnedKeys,
     blockedAttempts,
+    approvalDecisions,
     challengeHistory,
     seq,
     range,
@@ -397,6 +404,7 @@ export function App() {
     setNotes({});
     setPinnedKeys([]);
     setBlockedAttempts([]);
+    setApprovalDecisions({});
     setChallengeHistory([]);
     setActiveChallenge(undefined);
     setCurrentKey('pool');
@@ -424,6 +432,26 @@ export function App() {
       [key]: (prev[key] || []).filter((n) => n.id !== noteId)
     }));
   }, []);
+
+  const handleRecordApproval = useCallback(
+    (incKey: string, decision: ApprovalDecision) => {
+      setApprovalDecisions((prev) => ({
+        ...prev,
+        [incKey]: [decision, ...(prev[incKey] || [])]
+      }));
+      addNotification(
+        `Human approval gate (${decision.decision}) logged for ${decision.incident_id} — 0 changes applied`,
+        incKey,
+        'Medium'
+      );
+      pushToast(
+        `${decision.decision} recorded for ${decision.incident_id}. Execution blocked — 0 changes applied.`,
+        decision.decision === 'APPROVE' ? 'ok' : 'wn',
+        'Human Approval Gate'
+      );
+    },
+    [addNotification, pushToast]
+  );
 
   const handleSimulateBlockedWrite = useCallback(
     (action: string, target: string) => {
@@ -689,6 +717,8 @@ export function App() {
             onUpdateStatus={updateIncidentStatus}
             onAddNote={handleAddNote}
             onDeleteNote={handleDeleteNote}
+            approvalDecisions={approvalDecisions[currentIncident.key] || []}
+            onRecordApproval={handleRecordApproval}
             onNavigate={navigate}
             onNotifyToast={pushToast}
           />
@@ -727,6 +757,7 @@ export function App() {
           <AuditPage
             incidents={incidents}
             blockedAttempts={blockedAttempts}
+            approvalDecisions={approvalDecisions}
             onSimulateBlockedWrite={handleSimulateBlockedWrite}
             onNotifyToast={pushToast}
           />

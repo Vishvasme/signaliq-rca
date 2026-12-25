@@ -47,6 +47,67 @@ export interface RootCauseSummary {
   affected: string;
 }
 
+export interface RemediationRisk {
+  severity: 'low' | 'medium' | 'high';
+  description: string;
+  mitigation: string;
+}
+
+export interface RemediationImpact {
+  expected_recovery: string;
+  affected_services: string[];
+  estimated_downtime: string;
+  blast_radius: string;
+}
+
+export interface RollbackPlan {
+  trigger_conditions: string[];
+  steps: string[];
+  estimated_rollback_time: string;
+}
+
+export interface ApprovalGate {
+  required: boolean;
+  stopped_at_gate: boolean;
+  reason: string;
+}
+
+export interface RemediationPackage {
+  status: 'AWAITING_HUMAN_APPROVAL';
+  actions_applied: false;
+  approval_gate: ApprovalGate;
+  confidence_note?: string;
+  evidence_refs?: string[];
+  recommended_actions: string[];
+  risks: RemediationRisk[];
+  impact: RemediationImpact;
+  validation_steps: string[];
+  rollback_plan: RollbackPlan;
+}
+
+export interface ApprovalDecision {
+  incident_id: string;
+  decision: 'APPROVE' | 'REJECT';
+  reviewer: string;
+  comment?: string;
+  actions_applied: false;
+  execution_blocked: true;
+  message: string;
+  audit_ts?: string;
+  result_hash_sha256?: string;
+  source?: 'backend' | 'local';
+}
+
+export interface BackendAuditEntry {
+  ts: string;
+  incident_id: string;
+  tool: string;
+  method: string;
+  args: Record<string, unknown>;
+  result_hash_sha256: string;
+  ok: boolean;
+}
+
 export interface Incident {
   id: string;
   key: string;
@@ -80,6 +141,7 @@ export interface Incident {
     contradictionBonus: number;
     missingSourcePenalty: number;
   };
+  remediation_package?: RemediationPackage;
 }
 
 export interface ServiceNode {

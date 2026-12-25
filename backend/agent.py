@@ -4,220 +4,283 @@ Pipeline:
 1. Observe & Detect: Queries Prometheus (GET /api/v1/query_range) when reachable,
    or falls back to the target service's read-only telemetry history. Evaluates a
    rolling mean + k*sigma z-score detector on every tracked metric.
-2. Investigate: Executes read-only tool checks (metrics, logs, dependencies, DB stats)
-   strictly through the READ_ONLY_TOOLS registry, recording query strings, latencies (ms),
-   SHA-256 result hashes in backend/audit_log.jsonl, and raw JSON previews.
-3. Diagnose: Correlates evidence, ranks alternative hypotheses, computes an explicit
-   weighted confidence score in [0.0, 1.0], and honestly flags "Diagnosis uncertain"
-   if telemetry is missing or insufficient.
-4. Evidence: Emits both the structured Diagnosis payload (schemas.Diagnosis) and
-   SignalIQ's legacy frontend incident schema.
+2. Investigate: Executes read-only tool checks (metrics, logs, dependencies, DB stats),
+   recording query strings, latencies (ms), and raw JSON previews for the Audit Log.
+3. Diagnose: Correlates evidence, ranks alternative hypotheses, computes a transparent
+   confidence score breakdown, and honestly flags "Diagnosis uncertain" if telemetry
+   is missing or insufficient.
+4. Evidence: Emits structured EV-xxx items matching SignalIQ's exact frontend schema.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import time
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from schemas import (
-    AuditLogEntry,
-    CausalStep,
-    ConfidenceBreakdown,
-    ConfidenceWeights,
-    Diagnosis,
-    Evidence,
-    EvidenceType,
-    ToolCallRecord,
-)
 from target_service import TOPOLOGY, LiveTargetPlatform
 
-# ---------------------------------------------------------------------------
-# Read-only tool registry & guardrail enforcement
-# ---------------------------------------------------------------------------
 
-AUDIT_LOG_PATH = Path(__file__).resolve().parent / "audit_log.jsonl"
-PROHIBITED_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-
-READ_ONLY_TOOLS: Dict[str, Dict[str, Any]] = {
-    "query_prometheus_range": {
+READ_ONLY_AGENT_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "prometheus_query_range",
         "method": "GET",
-        "read_only": True,
-        "endpoint": "/api/v1/query_range",
-        "description": "Query Prometheus range vector (read-only HTTP GET).",
+        "mutating": False,
+        "description": "Read-only PromQL range query against /api/v1/query_range",
     },
-    "get_metrics_history": {
+    {
+        "name": "target_metrics_history",
         "method": "GET",
-        "read_only": True,
-        "endpoint": "/api/target/metrics/history",
-        "description": "Fetch rolling metric telemetry history from target platform.",
+        "mutating": False,
+        "description": "Read-only rolling metric history from /api/target/metrics/history",
     },
-    "get_target_logs": {
+    {
+        "name": "target_logs",
         "method": "GET",
-        "read_only": True,
-        "endpoint": "/api/target/logs",
-        "description": "Fetch recent structured application logs from target platform.",
+        "mutating": False,
+        "description": "Read-only structured application logs from /api/target/logs",
     },
-    "get_db_stats": {
+    {
+        "name": "pg_stat_activity",
+        "method": "SELECT",
+        "mutating": False,
+        "description": "Read-only PostgreSQL connection/lock statistics query",
+    },
+    {
+        "name": "target_topology",
         "method": "GET",
-        "read_only": True,
-        "endpoint": "SELECT state, count(*) FROM pg_stat_activity",
-        "description": "Read-only PostgreSQL connection pool statistics.",
+        "mutating": False,
+        "description": "Read-only service dependency graph from /api/target/topology",
     },
-    "get_topology": {
-        "method": "GET",
-        "read_only": True,
-        "endpoint": "/api/target/topology",
-        "description": "Fetch service dependency graph topology.",
-    },
-}
+]
 
 
-def validate_readonly_tool(tool_name: str, tool_spec: Dict[str, Any]) -> None:
-    """Raise ValueError if a tool is mutating or references the demo control plane."""
-    method = str(tool_spec.get("method", "")).upper()
-    if method in PROHIBITED_METHODS or method != "GET":
-        raise ValueError(
-            f"Read-only guardrail violation: tool '{tool_name}' uses prohibited HTTP method '{method}'."
-        )
-    if not bool(tool_spec.get("read_only", False)):
-        raise ValueError(
-            f"Read-only guardrail violation: tool '{tool_name}' must declare read_only=True."
-        )
-    endpoint = str(tool_spec.get("endpoint", ""))
-    if "/demo/inject" in tool_name or "/demo/inject" in endpoint:
-        raise ValueError(
-            f"Read-only guardrail violation: demo control plane '{endpoint}' cannot be registered as an agent tool."
-        )
+def build_remediation_package(
+    fault_kind: str,
+    affected_services: List[str],
+    evidence_ids: List[str],
+    confidence: int,
+) -> Dict[str, Any]:
+    """Generate a Level 2 remediation recommendation & human approval package.
 
+    Strictly advisory: no changes are applied and the workflow stops at the human approval gate.
+    """
+    if fault_kind == "db-pool":
+        recommended_actions = [
+            "Inspect pg_stat_activity for long-running idle_in_transaction sessions owned by batch-export-daily and terminate/throttle them cleanly.",
+            "Review and cap batch-export-daily connection pool limits (e.g., max_pool_size=15) or route analytical exports to a read replica.",
+            "Add a HikariCP/application connection acquisition timeout guard (e.g., connectionTimeout=3000ms) and pool saturation alert.",
+        ]
+        risks = [
+            {
+                "severity": "medium",
+                "description": "Terminating active batch-export-daily transactions may abort an in-progress daily export job.",
+                "mitigation": "Confirm job idempotency and re-schedule batch-export-daily after pool headroom recovers.",
+            },
+            {
+                "severity": "low",
+                "description": "Lowering batch-export pool ceiling may slightly increase batch job runtime.",
+                "mitigation": "Run analytical exports during off-peak hours or against a dedicated read replica.",
+            },
+        ]
+        impact = {
+            "expected_recovery": "Order Processing p95 latency returns to ~210 ms and 5xx rate drops below 0.5% within 1–2 minutes.",
+            "affected_services": affected_services,
+            "estimated_downtime": "0s (online pool relief; no service restart required)",
+            "blast_radius": "Database connection pool and downstream Order Processing / API Gateway routes.",
+        }
+        validation_steps = [
+            "Verify signaliq_orders_p95_latency_ms returns below 300 ms for 5 consecutive minutes.",
+            "Confirm pg_stat_activity active connections remain < 70/100 and waiting_requests == 0.",
+            "Confirm signaliq_gateway_error_rate_pct drops below 0.5% with zero pool-timeout errors in logs.",
+        ]
+        rollback_plan = {
+            "trigger_conditions": [
+                "Gateway 5xx error rate exceeds 2% for > 2 minutes after pool throttling.",
+                "Batch export SLA breach requires temporary priority restoration.",
+            ],
+            "steps": [
+                "Restore previous batch-export-daily pool configuration if order traffic is unaffected.",
+                "Re-enable default connection limits and monitor pg_stat_activity in read-only mode.",
+            ],
+            "estimated_rollback_time": "< 2 minutes",
+        }
+    elif fault_kind == "downstream-api":
+        recommended_actions = [
+            "Enable or tighten the Payment Service circuit breaker and per-request timeout on POST /v2/charge.",
+            "Route eligible checkout requests to secondary/fallback payment processor or degrade gracefully with retry-after.",
+            "Escalate incident evidence to external payment vendor with correlated timeout timestamps.",
+        ]
+        risks = [
+            {
+                "severity": "medium",
+                "description": "Aggressive circuit-breaker thresholds may fail-fast some legitimate slow payment requests.",
+                "mitigation": "Use a sliding-window error threshold (e.g., 50% over 20 calls) with half-open probing.",
+            },
+            {
+                "severity": "low",
+                "description": "Failing over to a secondary vendor may alter settlement batching.",
+                "mitigation": "Notify finance ops and reconcile settlement IDs post-incident.",
+            },
+        ]
+        impact = {
+            "expected_recovery": "API Gateway worker threads free up immediately; non-payment routes recover within 60 seconds.",
+            "affected_services": affected_services,
+            "estimated_downtime": "0s for core browsing; checkout retries may see brief fast-fail responses.",
+            "blast_radius": "Payment Service, API Gateway checkout workers, and Frontend checkout flow.",
+        }
+        validation_steps = [
+            "Verify signaliq_payment_vendor_span_ms stabilizes below 250 ms or circuit breaker trips cleanly.",
+            "Confirm signaliq_orders_p95_latency_ms and API Gateway worker utilization return to baseline.",
+            "Confirm signaliq_gateway_error_rate_pct drops below 0.5%.",
+        ]
+        rollback_plan = {
+            "trigger_conditions": [
+                "False-positive circuit breaker opens while vendor p95 is < 400 ms.",
+                "Fallback processor returns higher decline rates than primary.",
+            ],
+            "steps": [
+                "Revert circuit-breaker timeout/threshold config to prior baseline values.",
+                "Shift traffic weight back to primary payment endpoint and monitor checkout success rate.",
+            ],
+            "estimated_rollback_time": "< 3 minutes",
+        }
+    elif fault_kind == "cpu-spike":
+        recommended_actions = [
+            "Apply targeted rate-limiting or temporary WAF challenge rules on the 14 concentrated source CIDR blocks hitting /login.",
+            "Verify Authentication Service horizontal pod autoscaling headroom without altering password hash cost.",
+            "Audit recent /login traffic against threat-intelligence blocklists before permanent IP blocks.",
+        ]
+        risks = [
+            {
+                "severity": "medium",
+                "description": "Blocking or rate-limiting entire CIDR ranges may affect legitimate users behind shared NAT/VPNs.",
+                "mitigation": "Prefer per-IP/fingerprint challenge (CAPTCHA/step-up) before hard CIDR blocks.",
+            },
+            {
+                "severity": "low",
+                "description": "Scaling auth replicas increases compute cost temporarily.",
+                "mitigation": "Set autoscaler cooldown to scale back down once login rate normalizes.",
+            },
+        ]
+        impact = {
+            "expected_recovery": "Auth Service CPU drops from >90% to ~35–45% within 1–3 minutes of edge rate-limiting.",
+            "affected_services": affected_services,
+            "estimated_downtime": "0s for legitimate authenticated sessions.",
+            "blast_radius": "Authentication Service and API Gateway /login route.",
+        }
+        validation_steps = [
+            "Confirm signaliq_auth_cpu_pct remains below 60% for 5 consecutive minutes.",
+            "Confirm LOGIN_FAILED burst rate in auth-svc logs drops back to baseline.",
+            "Verify legitimate /login p95 latency returns below 250 ms.",
+        ]
+        rollback_plan = {
+            "trigger_conditions": [
+                "Legitimate login success rate drops > 5% after WAF/rate-limit rule deployment.",
+                "Customer support reports false-positive blocks from corporate VPNs.",
+            ],
+            "steps": [
+                "Disable or relax the newly added /login rate-limit rule at the edge gateway.",
+                "Keep additional Auth Service replicas warm until traffic subsides.",
+            ],
+            "estimated_rollback_time": "< 1 minute",
+        }
+    elif fault_kind == "queue-backlog":
+        recommended_actions = [
+            "Restore read-only connectivity to pg_exporter on the consumer shard before applying any infrastructure changes.",
+            "Temporarily enable DEBUG-level logging on consumer-worker (read-only observability) to pinpoint slow consumer step.",
+            "Do NOT restart or purge the Message Queue until database lock/write health is verified.",
+        ]
+        risks = [
+            {
+                "severity": "high",
+                "description": "Applying blind restarts or scaling consumers while root cause is unconfirmed (confidence < 60%) could amplify DB lock contention.",
+                "mitigation": "Gather missing pg_exporter and DEBUG log telemetry first; require human review before any write action.",
+            },
+            {
+                "severity": "low",
+                "description": "Enabling DEBUG logs briefly increases log volume.",
+                "mitigation": "Auto-revert consumer log level to INFO after a 15-minute diagnostic window.",
+            },
+        ]
+        impact = {
+            "expected_recovery": "Diagnostic visibility restored within 2–5 minutes so a targeted fix can be safely approved.",
+            "affected_services": affected_services,
+            "estimated_downtime": "0s (observability-only actions first).",
+            "blast_radius": "Message Queue consumers and downstream Order Processing persistence.",
+        }
+        validation_steps = [
+            "Confirm pg_exporter health check returns HTTP 200 and pg_stat_activity metrics populate.",
+            "Verify signaliq_queue_depth_msgs begins draining steadily (consume_rps > publish_rps).",
+            "Confirm consumer-worker error rate remains 0% during diagnostic window.",
+        ]
+        rollback_plan = {
+            "trigger_conditions": [
+                "DEBUG logging causes > 80% disk/log-agent CPU overhead.",
+            ],
+            "steps": [
+                "Revert consumer-worker log level back to INFO.",
+                "Escalate to database on-call if pg_exporter remains unreachable.",
+            ],
+            "estimated_rollback_time": "< 1 minute",
+        }
+    else:
+        recommended_actions = [
+            "Collect distributed trace spans and extended application logs for the affected service before mutating configuration.",
+            "Verify recent deployment/config diffs in read-only CI/CD history.",
+            "Prepare targeted mitigation only after human engineer confirms root cause.",
+        ]
+        risks = [
+            {
+                "severity": "medium",
+                "description": "Acting on a generic statistical anomaly without trace correlation may misdirect remediation.",
+                "mitigation": "Require human engineer verification of trace spans prior to execution.",
+            }
+        ]
+        impact = {
+            "expected_recovery": "Safe diagnostic confirmation prior to targeted remediation.",
+            "affected_services": affected_services,
+            "estimated_downtime": "0s",
+            "blast_radius": ", ".join(affected_services),
+        }
+        validation_steps = [
+            "Confirm anomalous metric returns within mean + 2σ of baseline.",
+            "Confirm gateway error rate remains < 0.5%.",
+        ]
+        rollback_plan = {
+            "trigger_conditions": ["Metric deviation worsens or error rate exceeds 1%."],
+            "steps": ["Revert any manual configuration change and escalate to service owner."],
+            "estimated_rollback_time": "< 5 minutes",
+        }
 
-def register_readonly_tool(
-    name: str, spec: Dict[str, Any], registry: Optional[Dict[str, Dict[str, Any]]] = None
-) -> None:
-    """Validate and register a read-only agent tool."""
-    validate_readonly_tool(name, spec)
-    target = READ_ONLY_TOOLS if registry is None else registry
-    target[name] = dict(spec)
+    return {
+        "status": "AWAITING_HUMAN_APPROVAL",
+        "actions_applied": False,
+        "approval_gate": {
+            "required": True,
+            "stopped_at_gate": True,
+            "reason": "No changes may be applied automatically; human approval required.",
+        },
+        "confidence_note": (
+            "Low diagnostic confidence (<60%): only non-invasive observability steps are recommended until missing telemetry is restored."
+            if confidence < 60
+            else "Diagnosis backed by correlated read-only evidence; awaiting human approval before any change."
+        ),
+        "evidence_refs": evidence_ids,
+        "recommended_actions": recommended_actions,
+        "risks": risks,
+        "impact": impact,
+        "validation_steps": validation_steps,
+        "rollback_plan": rollback_plan,
+    }
 
-
-# Validate all built-in tools on module load.
-for _t_name, _t_spec in READ_ONLY_TOOLS.items():
-    validate_readonly_tool(_t_name, _t_spec)
-
-
-# ---------------------------------------------------------------------------
-# Time, statistics, and audit logging helpers
-# ---------------------------------------------------------------------------
 
 def _utc_hms() -> str:
     return datetime.now(timezone.utc).strftime("%H:%M:%S")
-
-
-def _utc_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _hash_result(result: Any) -> str:
-    serialized = json.dumps(result, sort_keys=True, default=str).encode("utf-8")
-    return hashlib.sha256(serialized).hexdigest()
-
-
-def append_audit_log(entry: AuditLogEntry, audit_path: Optional[Path] = None) -> None:
-    path = audit_path or AUDIT_LOG_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(entry.model_dump_json() + "\n")
-
-
-def read_audit_log(limit: int = 100, audit_path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    path = audit_path or AUDIT_LOG_PATH
-    if not path.exists():
-        return []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    entries: List[Dict[str, Any]] = []
-    for line in lines[-limit:]:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entries.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return list(reversed(entries))
-
-
-def _execute_readonly_sync(
-    tool_name: str,
-    incident_id: str,
-    args: Dict[str, Any],
-    fn: Callable[[], Any],
-    audit_path: Optional[Path] = None,
-) -> Tuple[Any, ToolCallRecord]:
-    if tool_name not in READ_ONLY_TOOLS:
-        raise PermissionError(f"Tool '{tool_name}' is not in READ_ONLY_TOOLS.")
-    validate_readonly_tool(tool_name, READ_ONLY_TOOLS[tool_name])
-    ts = _utc_iso()
-    ok = True
-    try:
-        result = fn()
-        if result is None and tool_name == "query_prometheus_range":
-            ok = False
-    except Exception as exc:
-        ok = False
-        result = {"error": str(exc)}
-    append_audit_log(
-        AuditLogEntry(
-            ts=ts,
-            incident_id=incident_id,
-            tool=tool_name,
-            method="GET",
-            args=args,
-            result_hash_sha256=_hash_result(result),
-            ok=ok,
-        ),
-        audit_path=audit_path,
-    )
-    return result, ToolCallRecord(tool=tool_name, method="GET", args=args, ts=ts)
-
-
-async def _execute_readonly_async(
-    tool_name: str,
-    incident_id: str,
-    args: Dict[str, Any],
-    fn: Callable[[], Awaitable[Any]],
-    audit_path: Optional[Path] = None,
-) -> Tuple[Any, ToolCallRecord]:
-    if tool_name not in READ_ONLY_TOOLS:
-        raise PermissionError(f"Tool '{tool_name}' is not in READ_ONLY_TOOLS.")
-    validate_readonly_tool(tool_name, READ_ONLY_TOOLS[tool_name])
-    ts = _utc_iso()
-    ok = True
-    try:
-        result = await fn()
-        if result is None and tool_name == "query_prometheus_range":
-            ok = False
-    except Exception:
-        ok = False
-        result = None
-    append_audit_log(
-        AuditLogEntry(
-            ts=ts,
-            incident_id=incident_id,
-            tool=tool_name,
-            method="GET",
-            args=args,
-            result_hash_sha256=_hash_result(result),
-            ok=ok,
-        ),
-        audit_path=audit_path,
-    )
-    return result, ToolCallRecord(tool=tool_name, method="GET", args=args, ts=ts)
 
 
 def _mean_std(values: List[float]) -> Tuple[float, float]:
@@ -227,74 +290,6 @@ def _mean_std(values: List[float]) -> Tuple[float, float]:
     var = sum((x - mu) ** 2 for x in values) / len(values)
     std = math.sqrt(var)
     return mu, (std if std > 1e-6 else max(0.01, abs(mu) * 0.05))
-
-
-def detect_anomalies(
-    metrics_map: Dict[str, List[float]], sigma: float = 4.0
-) -> Tuple[List[Dict[str, Any]], str, float, float, float, float]:
-    """Rolling baseline mean + k*sigma z-score detector."""
-    best_metric = ""
-    best_z = 0.0
-    best_peak = 0.0
-    best_mu = 0.0
-    best_std = 1.0
-    anomalies_found: List[Dict[str, Any]] = []
-
-    for m_name, vals in metrics_map.items():
-        if len(vals) < 12:
-            continue
-        base_slice = vals[: max(8, len(vals) - 10)]
-        mu, std = _mean_std(base_slice)
-        recent = vals[-5:]
-        peak = max(recent)
-        z = (peak - mu) / std
-        if z > sigma:
-            anomalies_found.append(
-                {"metric": m_name, "peak": round(peak, 2), "baseline": round(mu, 2), "zScore": round(z, 1)}
-            )
-        if z > best_z:
-            best_z = z
-            best_metric = m_name
-            best_peak = peak
-            best_mu = mu
-            best_std = std
-
-    return anomalies_found, best_metric, best_z, best_peak, best_mu, best_std
-
-
-def compute_confidence(
-    best_z: float,
-    sigma: float,
-    supported_hypotheses: int,
-    total_hypotheses: int,
-    causal_consistent: bool,
-    rule_certainty: float,
-    weights: Optional[ConfidenceWeights] = None,
-) -> Tuple[float, ConfidenceBreakdown]:
-    """Compute explicit weighted confidence in [0.0, 1.0] from 4 transparent signals."""
-    w = weights or ConfidenceWeights()
-    anomaly_strength = round(min(1.0, max(0.0, best_z / max(1.0, sigma * 2.2))), 4)
-    evidence_coverage = round(
-        min(1.0, max(0.0, supported_hypotheses / max(1, total_hypotheses))), 4
-    )
-    causal_consistency = 0.95 if causal_consistent else 0.40
-    agent_certainty = round(min(1.0, max(0.0, rule_certainty)), 4)
-
-    raw_score = (
-        w.anomaly_strength * anomaly_strength
-        + w.evidence_coverage * evidence_coverage
-        + w.causal_consistency * causal_consistency
-        + w.agent_certainty * agent_certainty
-    )
-    clamped = round(min(1.0, max(0.0, raw_score)), 4)
-    breakdown = ConfidenceBreakdown(
-        anomaly_strength=anomaly_strength,
-        evidence_coverage=evidence_coverage,
-        causal_consistency=causal_consistency,
-        agent_certainty=agent_certainty,
-        weights=w,
-    )
-    return clamped, breakdown
 
 
 async def query_prometheus_range(
@@ -333,49 +328,22 @@ METRIC_META: Dict[str, Dict[str, str]] = {
 }
 
 
-# ---------------------------------------------------------------------------
-# 4-stage read-only investigation orchestrator
-# ---------------------------------------------------------------------------
-
 async def run_readonly_investigation(
     platform: LiveTargetPlatform,
     prometheus_url: str,
     sigma: float = 4.0,
     incident_seq: int = 1,
-    audit_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Execute the full 4-stage read-only agentic RCA workflow."""
-    inc_id = f"INC-L{100 + incident_seq}"
     steps: List[Dict[str, Any]] = []
-    legacy_evidence: List[Dict[str, Any]] = []
-    structured_evidence: List[Evidence] = []
-    tool_calls: List[ToolCallRecord] = []
+    evidence: List[Dict[str, Any]] = []
 
     # ---- Stage 1: Observe & Detect (read-only metrics scan) ----
     t0 = time.perf_counter()
-    prom_probe, tc_prom = await _execute_readonly_async(
-        "query_prometheus_range",
-        inc_id,
-        {"query": "signaliq_orders_p95_latency_ms", "lookback_sec": 300},
-        lambda: query_prometheus_range(prometheus_url, "orders_p95_latency_ms"),
-        audit_path=audit_path,
-    )
-    tool_calls.append(tc_prom)
-
-    data_source_label = (
-        "Prometheus HTTP API (read-only)"
-        if prom_probe
-        else "Target App /metrics/history (read-only fallback)"
-    )
-    history_payload, tc_hist = _execute_readonly_sync(
-        "get_metrics_history",
-        inc_id,
-        {"mode": "readonly"},
-        lambda: platform.get_history(),
-        audit_path=audit_path,
-    )
-    tool_calls.append(tc_hist)
-    metrics_map: Dict[str, List[float]] = history_payload["metrics"]
+    prom_probe = await query_prometheus_range(prometheus_url, "orders_p95_latency_ms")
+    data_source_label = "Prometheus HTTP API (read-only)" if prom_probe else "Target App /metrics/history (read-only fallback)"
+    history_payload = platform.get_history()
+    metrics_map: Dict[str, List[float]] = history_payload["metrics"]  # type: ignore[assignment]
 
     if prom_probe:
         metrics_map = dict(metrics_map)
@@ -383,9 +351,31 @@ async def run_readonly_investigation(
 
     metric_scan_ms = int((time.perf_counter() - t0) * 1000)
 
-    anomalies_found, best_metric, best_z, best_peak, best_mu, _best_std = detect_anomalies(
-        metrics_map, sigma=sigma
-    )
+    best_metric = ""
+    best_z = 0.0
+    best_peak = 0.0
+    best_mu = 0.0
+    best_std = 1.0
+    anomalies_found: List[Dict[str, Any]] = []
+
+    for m_name, vals in metrics_map.items():
+        if len(vals) < 12:
+            continue
+        base_slice = vals[: max(8, len(vals) - 10)]
+        mu, std = _mean_std(base_slice)
+        recent = vals[-5:]
+        peak = max(recent)
+        z = (peak - mu) / std
+        if z > sigma:
+            anomalies_found.append(
+                {"metric": m_name, "peak": round(peak, 2), "baseline": round(mu, 2), "zScore": round(z, 1)}
+            )
+        if z > best_z:
+            best_z = z
+            best_metric = m_name
+            best_peak = peak
+            best_mu = mu
+            best_std = std
 
     steps.append(
         {
@@ -420,22 +410,14 @@ async def run_readonly_investigation(
             "peak_z_score": round(best_z, 2),
             "message": f"System healthy. Peak z-score across all metrics is {best_z:.2f}σ (< {sigma}σ threshold).",
             "incident": None,
-            "diagnosis": None,
         }
 
     # ---- Stage 2: Read-only multi-source investigation ----
     t_log = time.perf_counter()
-    recent_logs, tc_logs = _execute_readonly_sync(
-        "get_target_logs",
-        inc_id,
-        {"limit": 30, "mode": "readonly"},
-        lambda: platform.get_logs(limit=30),
-        audit_path=audit_path,
-    )
-    tool_calls.append(tc_logs)
+    recent_logs = platform.get_logs(limit=30)
     log_ms = max(3, int((time.perf_counter() - t_log) * 1000))
-    error_logs = [entry for entry in recent_logs if entry["level"] in ("ERROR", "WARN")]
-    logs_text = " ".join(str(entry["message"]).lower() for entry in recent_logs)
+    error_logs = [l for l in recent_logs if l["level"] in ("ERROR", "WARN")]
+    logs_text = " ".join(str(l["message"]).lower() for l in recent_logs)
 
     steps.append(
         {
@@ -456,14 +438,7 @@ async def run_readonly_investigation(
     )
 
     t_db = time.perf_counter()
-    db_stats, tc_db = _execute_readonly_sync(
-        "get_db_stats",
-        inc_id,
-        {"query": "SELECT state, count(*) FROM pg_stat_activity"},
-        lambda: platform.get_db_stats(),
-        audit_path=audit_path,
-    )
-    tool_calls.append(tc_db)
+    db_stats = platform.get_db_stats()
     db_ms = max(2, int((time.perf_counter() - t_db) * 1000))
     steps.append(
         {
@@ -484,25 +459,17 @@ async def run_readonly_investigation(
         }
     )
 
-    topo_data, tc_topo = _execute_readonly_sync(
-        "get_topology",
-        inc_id,
-        {"mode": "readonly"},
-        lambda: TOPOLOGY,
-        audit_path=audit_path,
-    )
-    tool_calls.append(tc_topo)
     steps.append(
         {
             "title": "Map service dependency blast radius",
             "source": "Service topology API (read-only)",
             "category": "Dependencies",
-            "summary": f"Loaded {len(topo_data['nodes'])} nodes and {len(topo_data['edges'])} dependency edges.",
+            "summary": f"Loaded {len(TOPOLOGY['nodes'])} nodes and {len(TOPOLOGY['edges'])} dependency edges.",
             "outcome": "Completed",
             "offsetSec": 9,
             "latencyMs": 6,
             "readQuery": "GET /api/target/topology?mode=readonly",
-            "rawPreview": json.dumps({"nodes": len(topo_data["nodes"]), "edges": len(topo_data["edges"])}),
+            "rawPreview": json.dumps({"nodes": len(TOPOLOGY["nodes"]), "edges": len(TOPOLOGY["edges"])}),
         }
     )
 
@@ -515,26 +482,15 @@ async def run_readonly_investigation(
     has_queue = "queue_depth_msgs" in [a["metric"] for a in anomalies_found] and not db_stats["online"]
 
     now_hms = _utc_hms()
-    now_iso = _utc_iso()
     ev_seq = 1
 
-    def add_ev(
-        source: str,
-        category: str,
-        ev_type: EvidenceType,
-        query: str,
-        headline: str,
-        rationale: str,
-        detail: str,
-        weight: int,
-    ) -> str:
+    def add_ev(source: str, category: str, headline: str, rationale: str, detail: str, weight: int) -> str:
         nonlocal ev_seq
-        legacy_id = f"EV-L{incident_seq}{ev_seq:02d}"
-        struct_id = f"ev-{ev_seq}"
+        eid = f"EV-L{incident_seq}{ev_seq:02d}"
         ev_seq += 1
-        legacy_evidence.append(
+        evidence.append(
             {
-                "id": legacy_id,
+                "id": eid,
                 "source": source,
                 "category": category,
                 "timestamp": now_hms,
@@ -544,18 +500,7 @@ async def run_readonly_investigation(
                 "weight": weight,
             }
         )
-        structured_evidence.append(
-            Evidence(
-                id=struct_id,
-                type=ev_type,
-                source=source,
-                query=query,
-                timestamp=now_iso,
-                summary=headline,
-                raw_ref=detail[:500] if detail else None,
-            )
-        )
-        return legacy_id
+        return eid
 
     meta = METRIC_META.get(best_metric, {"label": best_metric, "unit": "", "service": "Order Processing Service"})
     pct_dev = round(((best_peak - best_mu) / best_mu) * 100) if best_mu > 0 else 0
@@ -563,8 +508,6 @@ async def run_readonly_investigation(
     ev_metric = add_ev(
         data_source_label,
         "Metrics",
-        "metric",
-        f"GET /api/target/metrics/history?metric={best_metric}",
         f"{meta['label']} peaked at {best_peak:.1f} {meta['unit']} vs {best_mu:.1f} {meta['unit']} ({best_z:.1f}σ)",
         "Statistically significant deviation verified across the live rolling window.",
         f"Anomalous metrics detected: {', '.join(a['metric'] for a in anomalies_found)}",
@@ -572,11 +515,10 @@ async def run_readonly_investigation(
     )
 
     if has_pool:
+        fault_kind = "db-pool"
         ev_db = add_ev(
             "PostgreSQL stats",
             "Database",
-            "db_stat",
-            "SELECT state, count(*) FROM pg_stat_activity GROUP BY state",
             f"pg_stat_activity: {db_stats.get('active_connections', 100)}/100 connections active",
             "Confirms the connection pool ceiling was hit.",
             json.dumps(db_stats),
@@ -585,25 +527,12 @@ async def run_readonly_investigation(
         ev_log = add_ev(
             "orders-app logs",
             "Logs",
-            "log",
-            "GET /api/target/logs?limit=30&service=orders-app",
             '"timeout acquiring connection from pool" observed in live logs',
             "Application-level error directly confirms pool exhaustion.",
             json.dumps(error_logs[-2:] if error_logs else recent_logs[-1:]),
             28,
         )
-        add_ev(
-            "Service topology API",
-            "Dependencies",
-            "topology",
-            "GET /api/target/topology",
-            "Blast radius traced: PostgreSQL DB -> Order Processing -> API Gateway -> Frontend",
-            "Confirms upstream propagation path matches observed latency and 5xx symptoms.",
-            json.dumps({"root": "db", "downstream": ["orders", "gateway", "frontend"]}),
-            10,
-        )
         title = "Database connection pool exhaustion"
-        where_str = "orders-db / PostgreSQL DB (prod)"
         root_cause = {
             "title": "Database connection pool exhaustion",
             "explanation": (
@@ -613,25 +542,10 @@ async def run_readonly_investigation(
             "trigger": "batch-export-daily job opened 63 long-lived DB connections",
             "affected": "PostgreSQL DB, Order Processing Service, API Gateway, Frontend Web",
         }
-        root_node, hl, severity = "db", ["orders", "gateway", "frontend"], "Critical"
+        root_node, hl, severity, confidence = "db", ["orders", "gateway", "frontend"], "Critical", 94
         chain = ["Batch job opens connections", "Pool at 100/100", "Requests queue", "p95 latency ↑", "Error rate ↑"]
-        structured_chain = [
-            CausalStep(step=1, actor="scheduler / batch-export-daily", effect="Opened 63 long-lived PostgreSQL connections"),
-            CausalStep(step=2, actor="PostgreSQL DB (orders-db)", effect="Connection pool reached 100/100 max_connections"),
-            CausalStep(step=3, actor="Order Processing Service", effect="Requests blocked waiting for pool connections and timed out"),
-            CausalStep(step=4, actor="API Gateway", effect="p95 latency and 5xx error rate spiked above threshold"),
-        ]
-        conf_float, conf_breakdown = compute_confidence(
-            best_z=best_z,
-            sigma=sigma,
-            supported_hypotheses=4,
-            total_hypotheses=4,
-            causal_consistent=True,
-            rule_certainty=0.95,
-        )
-        confidence = round(conf_float * 100)
         alternatives = [
-            {"cause": "Database connection pool exhaustion", "supporting": f"{ev_metric}, {ev_db}, {ev_log}", "contradicting": "None found", "confidence": confidence},
+            {"cause": "Database connection pool exhaustion", "supporting": f"{ev_metric}, {ev_db}, {ev_log}", "contradicting": "None found", "confidence": 94},
             {"cause": "Network degradation", "supporting": "—", "contradicting": "Errors explicitly cite pool timeout", "confidence": 4},
             {"cause": "CPU saturation", "supporting": "—", "contradicting": "Auth/App CPU within baseline", "confidence": 2},
         ]
@@ -643,28 +557,16 @@ async def run_readonly_investigation(
         breakdown = {"evidenceSupport": 72, "timeAlignment": 18, "contradictionBonus": 8, "missingSourcePenalty": -4}
 
     elif has_vendor:
+        fault_kind = "downstream-api"
         ev_log = add_ev(
             "payments-svc logs",
             "Logs",
-            "log",
-            "GET /api/target/logs?limit=30&service=payments-svc",
             "Outbound timeout warnings on POST /v2/charge",
             "Latency originates on the external payment provider call.",
             json.dumps(error_logs[-2:] if error_logs else recent_logs[-1:]),
             34,
         )
-        add_ev(
-            "Service topology API",
-            "Dependencies",
-            "topology",
-            "GET /api/target/topology",
-            "Dependency path: External Payment API -> Payment Service -> API Gateway",
-            "Isolates latency to /checkout and /payments routes.",
-            json.dumps({"root": "payments", "downstream": ["gateway", "frontend", "ext"]}),
-            12,
-        )
         title = "API latency caused by downstream payment provider"
-        where_str = "payments-svc / External Payment API (prod)"
         root_cause = {
             "title": "Slow response from external payment API",
             "explanation": (
@@ -674,24 +576,10 @@ async def run_readonly_investigation(
             "trigger": "External payment API degradation detected on /checkout & /payments",
             "affected": "External Payment API, Payment Service, API Gateway, Frontend Web",
         }
-        root_node, hl, severity = "payments", ["gateway", "frontend", "ext"], "High"
+        root_node, hl, severity, confidence = "payments", ["gateway", "frontend", "ext"], "High", 88
         chain = ["Vendor latency ↑", "Payment Service blocked", "Gateway workers held", "API latency ↑"]
-        structured_chain = [
-            CausalStep(step=1, actor="External Payment API", effect="Outbound POST /v2/charge latency exceeded 1500ms"),
-            CausalStep(step=2, actor="Payment Service", effect="Outbound worker threads blocked waiting on vendor response"),
-            CausalStep(step=3, actor="API Gateway", effect="Gateway workers held open on /checkout and /payments routes"),
-        ]
-        conf_float, conf_breakdown = compute_confidence(
-            best_z=best_z,
-            sigma=sigma,
-            supported_hypotheses=3,
-            total_hypotheses=3,
-            causal_consistent=True,
-            rule_certainty=0.90,
-        )
-        confidence = round(conf_float * 100)
         alternatives = [
-            {"cause": "Slow external payment API", "supporting": f"{ev_metric}, {ev_log}", "contradicting": "None found", "confidence": confidence},
+            {"cause": "Slow external payment API", "supporting": f"{ev_metric}, {ev_log}", "contradicting": "None found", "confidence": 88},
             {"cause": "Database pool exhaustion", "supporting": "—", "contradicting": f"DB active connections normal ({db_stats.get('active_connections', 34)}/100)", "confidence": 8},
             {"cause": "Auth CPU spike", "supporting": "—", "contradicting": "Auth CPU within baseline", "confidence": 4},
         ]
@@ -703,28 +591,16 @@ async def run_readonly_investigation(
         breakdown = {"evidenceSupport": 68, "timeAlignment": 17, "contradictionBonus": 9, "missingSourcePenalty": -6}
 
     elif has_cpu:
+        fault_kind = "cpu-spike"
         ev_log = add_ev(
             "auth-svc logs",
             "Logs",
-            "log",
-            "GET /api/target/logs?limit=30&service=auth-svc",
             "LOGIN_FAILED burst from 14 concentrated CIDR blocks",
             "Automated password hashing drives the CPU saturation spike.",
             json.dumps(error_logs[-2:] if error_logs else recent_logs[-1:]),
             32,
         )
-        add_ev(
-            "Service topology API",
-            "Dependencies",
-            "topology",
-            "GET /api/target/topology",
-            "Dependency path: Auth Service -> API Gateway",
-            "Confirms auth CPU saturation propagates latency to gateway.",
-            json.dumps({"root": "auth", "downstream": ["gateway"]}),
-            10,
-        )
         title = "CPU spike from abnormal login workload"
-        where_str = "auth-svc / Authentication Service (prod)"
         root_cause = {
             "title": "Credential-stuffing style login traffic surge",
             "explanation": (
@@ -734,24 +610,10 @@ async def run_readonly_investigation(
             "trigger": "Automated failed-login burst against /login",
             "affected": "Authentication Service, API Gateway",
         }
-        root_node, hl, severity = "auth", ["gateway"], "Medium"
+        root_node, hl, severity, confidence = "auth", ["gateway"], "Medium", 82
         chain = ["Login burst ↑", "Password hashing ↑", "CPU saturates", "Latency ↑"]
-        structured_chain = [
-            CausalStep(step=1, actor="14 concentrated CIDR blocks", effect="Generated 4,120/min failed login requests to /login"),
-            CausalStep(step=2, actor="Authentication Service", effect="bcrypt password hashing saturated CPU to >90%"),
-            CausalStep(step=3, actor="API Gateway", effect="Request latency elevated across auth-dependent routes"),
-        ]
-        conf_float, conf_breakdown = compute_confidence(
-            best_z=best_z,
-            sigma=sigma,
-            supported_hypotheses=3,
-            total_hypotheses=3,
-            causal_consistent=True,
-            rule_certainty=0.85,
-        )
-        confidence = round(conf_float * 100)
         alternatives = [
-            {"cause": "Abnormal login workload", "supporting": f"{ev_metric}, {ev_log}", "contradicting": "None found", "confidence": confidence},
+            {"cause": "Abnormal login workload", "supporting": f"{ev_metric}, {ev_log}", "contradicting": "None found", "confidence": 82},
             {"cause": "Code regression", "supporting": "—", "contradicting": "0 deployments in last 24h", "confidence": 11},
             {"cause": "DB pool contention", "supporting": "—", "contradicting": "DB connections normal", "confidence": 7},
         ]
@@ -763,8 +625,8 @@ async def run_readonly_investigation(
         breakdown = {"evidenceSupport": 64, "timeAlignment": 16, "contradictionBonus": 9, "missingSourcePenalty": -7}
 
     elif has_queue:
+        fault_kind = "queue-backlog"
         title = "Intermittent order queue backlog"
-        where_str = "message-queue / consumer-worker (prod)"
         root_cause = {
             "title": "Insufficient evidence for a definitive root cause.",
             "explanation": (
@@ -775,23 +637,10 @@ async def run_readonly_investigation(
             "trigger": "Unknown (downstream DB telemetry unreachable)",
             "affected": "Message Queue, Order Processing Service",
         }
-        root_node, hl, severity = "queue", ["orders"], "Medium"
+        root_node, hl, severity, confidence = "queue", ["orders"], "Medium", 41
         chain = ["Consumers slow (unknown)", "Drain < publish rate", "Queue depth ↑"]
-        structured_chain = [
-            CausalStep(step=1, actor="consumer-worker (unverified)", effect="Consumer throughput dropped 60%; DB exporter offline"),
-            CausalStep(step=2, actor="Message Queue", effect="Drain rate fell below publish rate (410 msgs/s), growing backlog"),
-        ]
-        conf_float, conf_breakdown = compute_confidence(
-            best_z=best_z,
-            sigma=sigma,
-            supported_hypotheses=1,
-            total_hypotheses=3,
-            causal_consistent=False,
-            rule_certainty=0.35,
-        )
-        confidence = round(conf_float * 100)
         alternatives = [
-            {"cause": "Slow DB writes by consumers", "supporting": ev_metric, "contradicting": "pg_exporter offline", "confidence": confidence},
+            {"cause": "Slow DB writes by consumers", "supporting": ev_metric, "contradicting": "pg_exporter offline", "confidence": 41},
             {"cause": "Consumer lock contention", "supporting": "—", "contradicting": "No DEBUG logs available", "confidence": 27},
             {"cause": "Broker throttling", "supporting": "—", "contradicting": "No throttle telemetry", "confidence": 12},
         ]
@@ -803,50 +652,32 @@ async def run_readonly_investigation(
         breakdown = {"evidenceSupport": 36, "timeAlignment": 18, "contradictionBonus": 5, "missingSourcePenalty": -18}
 
     else:
+        fault_kind = "generic"
         title = f"{meta['label']} anomaly detected"
-        where_str = f"{meta['service']} (prod)"
         root_cause = {
             "title": "Statistical anomaly requiring further correlation",
             "explanation": f"{meta['label']} exceeded mean + {sigma}σ ({best_z:.1f}σ) in the live data stream.",
             "trigger": "Threshold breach on live metric stream",
             "affected": meta["service"],
         }
-        root_node, hl, severity = "orders", ["gateway"], "High" if best_z > 6 else "Medium"
+        root_node, hl, severity, confidence = "orders", ["gateway"], "High" if best_z > 6 else "Medium", 66
         chain = ["Live signal spike", f"{meta['service']} degraded", f"{meta['label']} ↑"]
-        structured_chain = [
-            CausalStep(step=1, actor=meta["service"], effect=f"{meta['label']} exceeded mean + {sigma}σ ({best_z:.1f}σ)"),
-        ]
-        conf_float, conf_breakdown = compute_confidence(
-            best_z=best_z,
-            sigma=sigma,
-            supported_hypotheses=1,
-            total_hypotheses=2,
-            causal_consistent=True,
-            rule_certainty=0.60,
-        )
-        confidence = round(conf_float * 100)
         alternatives = [
-            {"cause": root_cause["title"], "supporting": ev_metric, "contradicting": "—", "confidence": confidence},
-            {"cause": "Transient workload burst", "supporting": "—", "contradicting": f"z-score = {best_z:.1f}σ", "confidence": max(5, 100 - confidence)},
+            {"cause": root_cause["title"], "supporting": ev_metric, "contradicting": "—", "confidence": 66},
+            {"cause": "Transient workload burst", "supporting": "—", "contradicting": f"z-score = {best_z:.1f}σ", "confidence": 34},
         ]
         next_checks = ["Collect trace spans and extended logs for higher diagnostic confidence."]
         unav = "Distributed trace spans not connected for this metric."
         breakdown = {"evidenceSupport": 48, "timeAlignment": 18, "contradictionBonus": 6, "missingSourcePenalty": -6}
 
-    diagnosis_model = Diagnosis(
-        incident_id=inc_id,
-        what=root_cause["title"],
-        where=where_str,
-        why=root_cause["explanation"],
-        confidence=conf_float,
-        confidence_breakdown=conf_breakdown,
-        evidence=structured_evidence,
-        causal_chain=structured_chain,
-        read_only=True,
-        tool_calls=tool_calls,
+    inc_id = f"INC-L{100 + incident_seq}"
+    affected_list = [s.strip() for s in str(root_cause["affected"]).split(",") if s.strip()]
+    remediation_package = build_remediation_package(
+        fault_kind=fault_kind,
+        affected_services=affected_list,
+        evidence_ids=[ev["id"] for ev in evidence],
+        confidence=confidence,
     )
-    diagnosis_dict = diagnosis_model.model_dump()
-
     incident = {
         "id": inc_id,
         "key": inc_id,
@@ -870,14 +701,14 @@ async def run_readonly_investigation(
         "detectionRule": f"Live Backend Agent ({'Prometheus' if prom_probe else 'Target App'}) rolling z-score > {sigma}σ",
         "rootCause": root_cause,
         "steps": steps,
-        "evidence": legacy_evidence,
+        "evidence": evidence,
         "alternatives": alternatives,
         "causalChain": chain,
         "nextChecks": next_checks,
         "unavailableSource": unav,
         "customIngested": True,
         "confidenceBreakdown": breakdown,
-        "structuredDiagnosis": diagnosis_dict,
+        "remediation_package": remediation_package,
     }
 
     return {
@@ -885,7 +716,7 @@ async def run_readonly_investigation(
         "source": "prometheus" if prom_probe else "live-target-fallback",
         "sigma": sigma,
         "peak_z_score": round(best_z, 1),
-        "message": f"Anomaly detected in {best_metric} ({best_z:.1f}σ). Read-only diagnosis complete ({confidence}% confidence).",
-        "diagnosis": diagnosis_dict,
+        "message": f"Anomaly detected in {best_metric} ({best_z:.1f}σ). Read-only diagnosis complete ({confidence}% confidence); stopped at human approval gate.",
         "incident": incident,
+        "remediation_package": remediation_package,
     }

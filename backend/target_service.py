@@ -197,8 +197,8 @@ class LiveTargetPlatform:
 
             if mode == "healthy":
                 self.logs.append(LogEntry(now, "platform", "INFO", "All demo faults cleared; baseline restored"))
-                # Refill smooth healthy tail so detector resets cleanly.
-                for _ in range(12):
+                # Refill full healthy window so baseline resets cleanly between faults/tests.
+                for _ in range(self._history_len):
                     self._append_sample()
             elif mode == "db-pool":
                 self.logs.append(
