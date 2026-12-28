@@ -34,3 +34,10 @@ Every agent tool execution is appended as a JSON Lines record to `backend/audit_
   "ok": true
 }
 ```
+
+## 5. Level 2 Human Approval Gate
+SignalIQ's Level 2 remediation workflow extends the Level 1 read-only contract without introducing any automated write capability:
+- All agent investigation tools remain strictly **GET-only / SELECT-only**.
+- Remediation recommendations (`remediation_package`) are **advisory only** and never executed by the agent.
+- `POST /api/approvals/{incident_id}/decision` only appends a `human_approval_gate` audit entry (`method: "DECISION"`) to `backend/audit_log.jsonl` and never mutates target systems.
+- `actions_applied` is strictly enforced as `false` (with `execution_blocked: true`) on both remediation packages and approval decision responses.

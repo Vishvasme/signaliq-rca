@@ -45,7 +45,12 @@
 - **Speaker notes**: Clarify that current anomaly detection (rolling z-score) and hypothesis scoring are deterministic and reproducible without external API keys, and note that missing telemetry streams (e.g., slow-query logs or external vendor logs) are explicitly surfaced in `unavailableSource`.
 - **What to show on screen**: **Uncertain case** (`queue-backlog`) warning banner in **AI Investigation** (`#investigation`).
 
-## Slide 10: Level 2 Plan — Remediation Recommendation + Approval
-- **Core message**: Level 1 diagnosis feeds directly into safe, human-approved Level 2 remediation.
-- **Speaker notes**: Outline how the structured `Diagnosis` output (`docs/diagnosis.schema.json`) and `audit_log.jsonl` enable Level 2: generating ranked remediation playbooks (e.g., kill idle-in-transaction connections, adjust pool limits) behind an explicit human-approval gate before any write action is permitted.
-- **What to show on screen**: `docs/diagnosis.schema.json` or **Reports** (`#reports`) export preview.
+## Slide 10: Level 2 Solution — Remediation Recommendation & Hard Human Approval Gate
+- **Core message**: Level 1 diagnosis feeds directly into a safe, risk-assessed Level 2 remediation package that **stops at a hard human approval gate** (`actions_applied: false`).
+- **Speaker notes**: Demo the full Level 2 flow end-to-end: start `healthy` → inject `db-pool` → inspect Level 1 Diagnosis → review Level 2 Remediation & Human Approval Package (Recommended Actions, Risks, Impact, Validation, Rollback) → submit APPROVE/REJECT decision and show it logged in `audit_log.jsonl` with zero target-system changes executed.
+- **What to show on screen**: **AI Investigation** (`#investigation`) Level 2 panel and **Audit Log** (`#audit`) showing `human_approval_gate` (`DECISION`).
+- **Key bullets**:
+  - **Remediation & Human Approval Package UI**: Rendered directly below the Diagnosis / Causal Chain / Evidence cards with ordered `recommended_actions[]` tailored to each fault mode (`db-pool`, `downstream-api`, `cpu-spike`, `queue-backlog`).
+  - **Risks / Impact / Validation / Rollback**: Explicit risk table (severity + mitigation), expected recovery & blast radius, read-only `validation_steps[]`, and `rollback_plan` with trigger conditions.
+  - **Hard Human Approval Gate**: Prominent stop banner (`AWAITING_HUMAN_APPROVAL`, `actions_applied: false`); `POST /api/approvals/{incident_id}/decision` only logs the decision to `backend/audit_log.jsonl` with `execution_blocked: true`.
+  - **Level 2 Live Demo Flow**: `healthy` → `db-pool` → Diagnosis → Remediation Package → Stop at Approval Gate (approve/reject logged, zero mutations).

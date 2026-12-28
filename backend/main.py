@@ -133,6 +133,11 @@ def prometheus_metrics() -> str:
     return platform.render_prometheus_text()
 
 
+@app.get("/health")
+def health_alias():
+    return {"status": "ok"}
+
+
 @app.get("/api/health")
 async def health_check():
     prom_ok = False
