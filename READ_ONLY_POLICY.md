@@ -1,27 +1,26 @@
 # SignalIQ Read-Only Policy
 
-SignalIQ RCA (Level 1: Detection and Root Cause Diagnosis) is designed to be **strictly read-only** against every system it investigates.
+SignalIQ RCA is designed to be **strictly read-only** against every system it investigates across both Level 1 (Detection & Root Cause Diagnosis) and Level 2 (Remediation Recommendation & Human Approval Gate).
 
-## 1. GET-Only Agent Tool Registry
-Every tool available to the AI diagnostic workflow is declared in `READ_ONLY_TOOLS` inside `backend/agent.py`.
-- Each registered tool must declare `method="GET"` and `read_only=True`.
-- A runtime guardrail (`validate_readonly_tool` / `register_readonly_tool`) raises `ValueError` if any tool uses `POST`, `PUT`, `PATCH`, or `DELETE`, or omits `read_only=True`.
+## 1. GET / SELECT-Only Agent Tool Registry (`backend/guard.py`)
+Every tool available to the AI diagnostic workflow is guarded by `backend/guard.py` (and `READ_ONLY_TOOLS` in `backend/agent.py`):
+- Each registered tool must declare `method="GET"` (or `SELECT`-only database query) and `read_only=True`.
+- Runtime guardrails raise `ValueError` if any tool uses `POST`, `PUT`, `PATCH`, or `DELETE`, or omits `read_only=True`.
 - The agent never issues mutating HTTP requests or write SQL queries against the target service or Prometheus.
 
 ## 2. Demo Control Plane Separation (`/demo/inject/*`)
-- `POST /demo/inject/{mode}` belongs solely to the local demo harness (`backend/main.py`) so presenters and judges can reproduce live faults (`db-pool`, `downstream-api`, `cpu-spike`, `queue-backlog`).
-- `/demo/inject/*` is **not** in `READ_ONLY_TOOLS` and is **never** called by the agent. The guardrail explicitly rejects any tool referencing `/demo/inject`.
-- The endpoint is gated by the `DEMO_MODE` environment variable (default `"true"` for local demos). When `DEMO_MODE=false`, `/demo/inject/*` returns HTTP `403`.
+- `POST /demo/inject/{mode}` belongs solely to the isolated demo harness (`backend/target_service.py` / `backend/main.py`) so presenters and judges can reproduce live faults (`db-pool`, `downstream-api`, `cpu-spike`, `queue-backlog`, `healthy`/`reset`).
+- `/demo/inject/*` is **not** in the agent tool registry and is **never** called by the agent. The guardrail explicitly rejects any tool referencing `/demo/inject`.
 
-## 3. Automated Guardrail Enforcement (`pytest`)
-The read-only contract is verified continuously by `tests/test_readonly_guard.py`:
-- Asserts every tool in `READ_ONLY_TOOLS` has `method == "GET"` and `read_only is True`.
-- Asserts `register_readonly_tool` raises `ValueError` for `POST`, `PUT`, `PATCH`, and `DELETE`.
-- Asserts `/demo/inject` cannot be registered in the agent tool registry.
-- Asserts one audit log entry is appended per agent tool call.
+## 3. Automated Guardrail & Seal Verification (`pytest`)
+The read-only and audit-integrity contracts are enforced by automated suites in `tests/`:
+- `tests/test_readonly_guard.py` — asserts every agent tool is `GET`/`SELECT`-only and rejects `POST`, `PUT`, `PATCH`, `DELETE`, and `/demo/inject`.
+- `tests/test_audit_seal.py` — verifies the SHA-256 hash-chain seal on `backend/audit_log.jsonl`.
+- `tests/test_approval_gate.py` — verifies the hard stop at `AWAITING_HUMAN_APPROVAL` with `actions_applied: false` and `execution_blocked: true`.
+- `tests/test_end_to_end.py` — verifies the full inject → investigate → approve (log-only) → reset lifecycle.
 
-## 4. Audit Log Location & Format
-Every agent tool execution is appended as a JSON Lines record to `backend/audit_log.jsonl` (and exposed read-only via `GET /api/audit`):
+## 4. Sealed Audit Log Location & Format
+Every agent tool execution and human approval decision is appended to the sealed, hash-chained JSON Lines file `backend/audit_log.jsonl` (exposed read-only via `GET /api/audit`):
 
 ```json
 {
